@@ -113,15 +113,12 @@ _MENTION_ROLE_RE = re.compile(r"<@&\d+>")
 _MENTION_USER_RE = re.compile(r"<@!?\d+>")
 _VARIATION_SELECTOR_16 = "\ufe0f"
 _EXEC_APPROVAL_REACTIONS = (
-    ("✅", "once", "approve once"),
-    ("🕒", "session", "approve for this session"),
-    ("♾️", "always", "always approve"),
-    ("❌", "deny", "deny"),
+    ("✅", "once", "同意一次"),
+    ("❌", "deny", "拒绝"),
 )
 _SLASH_CONFIRM_REACTIONS = (
-    ("✅", "once", "approve once"),
-    ("♾️", "always", "always approve"),
-    ("❌", "cancel", "cancel"),
+    ("✅", "once", "同意"),
+    ("❌", "cancel", "拒绝"),
 )
 _PLUGIN_ROOT = Path(__file__).resolve().parent
 
@@ -5261,6 +5258,8 @@ class FluxerAdapter(BasePlatformAdapter):
         custom_id = str(interaction_data.get("custom_id") or "")
         action = self._pending_component_actions.get(custom_id)
         if not action:
+            if custom_id.startswith(("community_full:", "community_close:", "kanban:")):
+                await self._handle_community_component(custom_id, data)
             return
         user_id = self._interaction_user_id(data)
         if not self._interaction_user_allowed(user_id):
@@ -5281,6 +5280,49 @@ class FluxerAdapter(BasePlatformAdapter):
         elif action.get("kind") == "slash_confirm":
             self._pending_component_actions.pop(custom_id, None)
             await self._resolve_slash_confirm_action(action, user_id=user_id, interaction=data)
+
+    async def _handle_community_component(self, custom_id: str, data: Dict[str, Any]) -> None:
+        """Handle community summary buttons created by the standalone digest scripts."""
+        user_id = self._interaction_user_id(data)
+        if not self._interaction_user_allowed(user_id):
+            logger.info("Fluxer community component ignored for unauthorized user %s", user_id or "<missing>")
+            return
+        parts = custom_id.split(":")
+        try:
+            if parts[0] == "community_close" and len(parts) >= 2:
+                thread_id = parts[1]
+                await self._request(
+                    "PATCH",
+                    f"/channels/{_quote_id(thread_id)}",
+                    json={"archived": True, "locked": True},
+                )
+                await self._respond_to_interaction(data, content="已关闭该帖子。")
+            elif parts[0] == "kanban" and len(parts) >= 3:
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "/opt/data/scripts/fluxer/kanban_action.py",
+                    parts[1],
+                    parts[2],
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                out, _err = await asyncio.wait_for(proc.communicate(), timeout=30)
+                text = (out or b"").decode(errors="replace").strip() or "已处理。"
+                await self._respond_to_interaction(data, content=text, components=[])
+            elif parts[0] == "community_full" and len(parts) >= 2:
+                community = parts[1]
+                await self._respond_to_interaction(data, content="正在生成全量播报…")
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "/opt/data/scripts/fluxer/community_actions.py",
+                    "full",
+                    community,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                await asyncio.wait_for(proc.communicate(), timeout=60)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Fluxer community component %s failed: %s", custom_id, exc)
 
     async def _resolve_exec_approval_action(self, action: Dict[str, Any], *, user_id: str, interaction: Optional[Dict[str, Any]] = None) -> None:
         message_id = str(action.get("message_id") or (((interaction or {}).get("message") or {}).get("id")) or "")
