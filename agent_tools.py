@@ -101,7 +101,11 @@ def _fluxer_request(
         raise ValueError("invalid Fluxer HTTP(S) API URL")
     req = urllib.request.Request(
         url, data=None if body is None else json.dumps(body).encode(), method=method,
-        headers={"Authorization": f"Bot {token}", "Content-Type": "application/json"},
+        headers={
+            "Authorization": f"Bot {token}", "Content-Type": "application/json",
+            # Cloudflare in front of the API bans urllib's default signature (error 1010).
+            "User-Agent": "Hermes-Fluxer/0.3",
+        },
     )
     # scheme is constrained to http(s) above; URL host comes from config, not the model
     opener = urllib.request.build_opener(_NoRedirect())
