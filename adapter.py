@@ -113,17 +113,72 @@ _MENTION_ROLE_RE = re.compile(r"<@&\d+>")
 _MENTION_USER_RE = re.compile(r"<@!?\d+>")
 _VARIATION_SELECTOR_16 = "\ufe0f"
 _EXEC_APPROVAL_REACTIONS = (
-    ("✅", "once", "approve once"),
-    ("🕒", "session", "approve for this session"),
-    ("♾️", "always", "always approve"),
-    ("❌", "deny", "deny"),
+    ("✅", "once", "Allow Once"),
+    ("🕒", "session", "Allow Session"),
+    ("♾️", "always", "Always Allow"),
+    ("❌", "deny", "Deny"),
 )
 _SLASH_CONFIRM_REACTIONS = (
-    ("✅", "once", "approve once"),
-    ("♾️", "always", "always approve"),
-    ("❌", "cancel", "cancel"),
+    ("✅", "once", "Approve Once"),
+    ("♾️", "always", "Always Approve"),
+    ("❌", "cancel", "Cancel"),
 )
 _PLUGIN_ROOT = Path(__file__).resolve().parent
+
+
+def _fluxer_t(key: str, default: str, **kwargs: Any) -> str:
+    """Resolve a localized Fluxer UI string via Hermes' i18n catalog when available."""
+    try:
+        from agent.i18n import t
+
+        rendered = t(key, **kwargs)
+        if isinstance(rendered, str) and rendered and rendered != key:
+            return rendered
+    except Exception:
+        pass
+    try:
+        return default.format(**kwargs)
+    except Exception:
+        return default
+
+
+def _localized_exec_approval_specs(
+    actions: Optional[List[tuple[str, str, str]]] = None,
+) -> tuple[tuple[str, str, str], ...]:
+    """Build localized (emoji, choice, label) specs preserving host action filtering."""
+    label_by_choice: Dict[str, str] = {}
+    allowed_choices: Optional[set[str]] = None
+    if actions is not None:
+        allowed_choices = set()
+        for label, choice, _style in actions:
+            if not choice:
+                continue
+            allowed_choices.add(choice)
+            if label:
+                label_by_choice[choice] = label
+    specs = []
+    for emoji, choice, default_label in _EXEC_APPROVAL_REACTIONS:
+        if allowed_choices is not None and choice not in allowed_choices:
+            continue
+        label = label_by_choice.get(choice) or _fluxer_t(
+            f"gateway.exec_approval.action_{choice}",
+            default_label,
+        )
+        specs.append((emoji, choice, label))
+    return tuple(specs)
+
+
+def _localized_slash_confirm_specs() -> tuple[tuple[str, str, str], ...]:
+    """Build localized (emoji, choice, label) specs for slash-command confirmations."""
+    key_by_choice = {
+        "once": "platform.discord.slash_confirm.approve_once",
+        "always": "platform.discord.slash_confirm.always_approve",
+        "cancel": "platform.discord.slash_confirm.cancel",
+    }
+    return tuple(
+        (emoji, choice, _fluxer_t(key_by_choice[choice], default_label))
+        for emoji, choice, default_label in _SLASH_CONFIRM_REACTIONS
+    )
 
 
 def _fluxer_env(name: str, default: Any = None) -> Any:
@@ -2281,27 +2336,31 @@ class FluxerAdapter(BasePlatformAdapter):
                 allow_permanent=allow_permanent, allow_session=allow_session,
                 smart_denied=smart_denied, request_id=request_id,
             )
-        description = "dangerous command" if description is None else description
+        specs = _localized_exec_approval_specs()
+        description = _fluxer_t("gateway.exec_approval.default_reason", "dangerous command") if description is None else description
         cmd_display = command if len(command) <= 3200 else command[:3197] + "..."
-        reaction_hint = " • ".join(f"{emoji} {label}" for emoji, _choice, label in _EXEC_APPROVAL_REACTIONS)
+        reaction_hint = " • ".join(f"{emoji} {label}" for emoji, _choice, label in specs)
         content = (
             "**Command approval required**\n"
             f"```\n{cmd_display}\n```\n"
             f"Reason: {description}\n\n"
-            f"React: {reaction_hint}\n"
+            f"{reaction_hint}\n"
             "Reply with `/approve once`, `/approve session`, `/approve always`, or `/deny`."
         )
         return await self._send_fluxer_exec_approval(
-            chat_id, session_key, metadata, content, _EXEC_APPROVAL_REACTIONS,
+            chat_id, session_key, metadata, content, specs,
         )
 
     async def _send_exec_approval_prompt(self, prompt) -> SendResult:
         if not prompt.request_id:
             return SendResult(success=False, error="Fluxer approval requires a request ID")
-        allowed_choices = {choice for _label, choice, _style in prompt.actions}
-        specs = tuple(spec for spec in _EXEC_APPROVAL_REACTIONS if spec[1] in allowed_choices)
+        specs = _localized_exec_approval_specs(list(prompt.actions or ()))
+        legend = " • ".join(f"{emoji} {label}" for emoji, _choice, label in specs)
+        content = prompt.text or ""
+        if legend and legend not in content:
+            content = f"{content.rstrip()}\n\n{legend}" if content else legend
         return await self._send_fluxer_exec_approval(
-            prompt.chat_id, prompt.session_key, prompt.metadata, prompt.text, specs,
+            prompt.chat_id, prompt.session_key, prompt.metadata, content, specs,
             request_id=prompt.request_id,
         )
 
@@ -2367,16 +2426,17 @@ class FluxerAdapter(BasePlatformAdapter):
     ) -> SendResult:
         """Send a slash-command confirmation prompt with clickable reactions."""
         target_id = await self._resolve_thread_container(chat_id, metadata, session_key)
+        specs = _localized_slash_confirm_specs()
         content_message = (message or "").rstrip()
         if not re.search(r"/(?:approve|always|cancel)", content_message, flags=re.IGNORECASE):
             content_message = f"{content_message}\n\n_Text fallback: reply `/approve`, `/always`, or `/cancel`._"
-        reaction_hint = " • ".join(f"{emoji} {label}" for emoji, _choice, label in _SLASH_CONFIRM_REACTIONS)
-        content_message = f"{content_message}\n\nReact: {reaction_hint}"
+        reaction_hint = " • ".join(f"{emoji} {label}" for emoji, _choice, label in specs)
+        content_message = f"{content_message}\n\n{reaction_hint}"
         content = f"**{title}**\n{content_message}"
         try:
             buttons, component_actions = _fluxer_action_buttons(
                 prefix="fluxer_confirm",
-                specs=_SLASH_CONFIRM_REACTIONS,
+                specs=specs,
                 danger_choice="cancel",
             )
             data, components_enabled = await self._post_message_with_optional_components(
@@ -2396,7 +2456,7 @@ class FluxerAdapter(BasePlatformAdapter):
                     confirm_id=confirm_id,
                     channel_id=target_id,
                 )
-            for emoji, choice, _label in _SLASH_CONFIRM_REACTIONS:
+            for emoji, choice, _label in specs:
                 self._pending_reaction_actions[f"{message_id}:{_normalize_reaction_emoji(emoji)}"] = {
                     "kind": "slash_confirm",
                     "message_id": message_id,
@@ -2406,7 +2466,7 @@ class FluxerAdapter(BasePlatformAdapter):
                     "choice": choice,
                 }
             await self._add_optional_reactions(
-                target_id, message_id, [emoji for emoji, _choice, _label in _SLASH_CONFIRM_REACTIONS]
+                target_id, message_id, [emoji for emoji, _choice, _label in specs]
             )
             return SendResult(success=True, message_id=message_id, raw_response=data)
         except Exception as exc:
@@ -5304,7 +5364,11 @@ class FluxerAdapter(BasePlatformAdapter):
             if interaction:
                 await self._run_optional_ui(
                     self._respond_to_interaction(
-                        interaction, content="This approval is no longer pending or you cannot answer it.",
+                        interaction,
+                        content=_fluxer_t(
+                            "platform.discord.approval.no_longer_pending",
+                            "This approval is no longer pending or you cannot answer it.",
+                        ),
                         ephemeral=True,
                     )
                 )
@@ -5317,8 +5381,23 @@ class FluxerAdapter(BasePlatformAdapter):
         for rid, state in list(self._pending_reaction_actions.items()):
             if state.get("message_id") == message_id:
                 self._pending_reaction_actions.pop(rid, None)
-        label = {"once": "approved once", "session": "approved for session", "always": "approved permanently", "deny": "denied"}.get(choice, choice)
-        resolved_content = f"{pending.get('content') or 'Command approval required'}\n\nResolved: {label} by <@{user_id}>."
+        default_labels = {
+            "once": "approved once",
+            "session": "approved for session",
+            "always": "approved permanently",
+            "deny": "denied",
+        }
+        label = _fluxer_t(
+            f"platform.discord.approval.resolved_{choice}",
+            default_labels.get(choice, choice),
+        )
+        status_line = _fluxer_t(
+            "platform.discord.approval.by_user",
+            "{label} by {user}",
+            label=label,
+            user=f"<@{user_id}>",
+        )
+        resolved_content = f"{pending.get('content') or 'Command approval required'}\n\n{status_line}"
         try:
             if interaction:
                 await self._run_optional_ui(
@@ -5345,8 +5424,22 @@ class FluxerAdapter(BasePlatformAdapter):
         for rid, state in list(self._pending_reaction_actions.items()):
             if state.get("message_id") == message_id:
                 self._pending_reaction_actions.pop(rid, None)
+        default_slash_labels = {
+            "once": "Approved once",
+            "always": "Always approved",
+            "cancel": "Cancelled",
+        }
+        status_label = _fluxer_t(
+            f"platform.discord.slash_confirm.resolved_{choice}",
+            default_slash_labels.get(choice, choice),
+        )
         try:
-            content = f"Slash confirmation: {choice} by <@{user_id}>."
+            content = _fluxer_t(
+                "platform.discord.approval.by_user",
+                "{label} by {user}",
+                label=status_label,
+                user=f"<@{user_id}>",
+            )
             if interaction:
                 await self._run_optional_ui(
                     self._respond_to_interaction(interaction, content=content, components=[])
