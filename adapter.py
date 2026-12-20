@@ -97,11 +97,11 @@ def _link_previews_enabled() -> bool:
     raw = (os.environ.get("FLUXER_LINK_PREVIEWS") or "").strip().lower()
     return raw in {"on", "true", "1", "yes"}
 
-# Reaction-answerable decisions: choice prompts expose 1-4 keycap reactions, and a keycap
-# (1-4) or approve/deny (✅/❌) reaction on a bot message with no pending action is
+# Reaction-answerable decisions: choice prompts expose 1-9 keycap reactions, and a keycap
+# (1-9) or approve/deny (✅/❌) reaction on a bot message with no pending action is
 # forwarded to the agent as a synthetic user message.
-_CLARIFY_REACTION_EMOJIS = tuple(f"{digit}\ufe0f\u20e3" for digit in "1234")
-_REACTION_ANSWER_DIGITS = {f"{digit}\u20e3": digit for digit in "1234"}
+_CLARIFY_REACTION_EMOJIS = tuple(f"{digit}\ufe0f\u20e3" for digit in "123456789")
+_REACTION_ANSWER_DIGITS = {f"{digit}\u20e3": digit for digit in "123456789"}
 _DECISION_REACTION_LABELS = {"\u2705": "approve", "\u274c": "deny"}
 _REACTION_FORWARD_DEDUPE_SECONDS = 600.0
 
@@ -117,9 +117,9 @@ _REST_RATE_LIMIT_MAX_DELAY = 60.0
 _THREAD_MEMBER_ADD_TIMEOUT_SECONDS = 2.0
 # One budget for an entire optional affordance/retirement batch, including REST
 # retries. Explicit react/unreact actions retain the normal request contract.
-# High-latency Fluxer instances (~0.9s/req) need headroom for 4 sequential
+# High-latency Fluxer instances (~0.9s/req) need headroom for up to 9 sequential
 # keycaps or edit+cleanup during card retirement.
-_OPTIONAL_UI_TIMEOUT_SECONDS = 10.0
+_OPTIONAL_UI_TIMEOUT_SECONDS = 15.0
 _PRESENCE_STATUSES = frozenset({"online", "idle", "dnd", "invisible", "offline"})
 _DEFAULT_PRESENCE_STATUS = "online"
 _DEFAULT_BACKLOG_LIMIT = 25
@@ -1390,11 +1390,11 @@ def _normalize_reaction_emoji(value: Any) -> str:
 
 
 def _keycap_emojis_in_text(content: Any) -> List[str]:
-    """Option keycap emojis (1-4) that a message already spells out in text.
+    """Option keycap emojis (1-9) that a message already spells out in text.
 
     Matches both the full emoji-presentation form (digit + VS16 + keycap) and
     the bare keycap form (digit + keycap) so a sender's exact encoding never
-    hides an option. Returns the send form, ordered 1-4 and deduped.
+    hides an option. Returns the send form, ordered 1-9 and deduped.
     """
     probe = str(content or "").replace(_VARIATION_SELECTOR_16, "")
     return [emoji for emoji in _CLARIFY_REACTION_EMOJIS if f"{emoji[0]}\u20e3" in probe]
@@ -2129,7 +2129,7 @@ class FluxerAdapter(BasePlatformAdapter):
     async def _attach_keycap_reactions(self, chat_id: str, message_id: str, content: str) -> None:
         """Make a plain-message decision ask tappable.
 
-        A message that spells its options out as 1-4 keycap emojis gets the
+        A message that spells its options out as 1-9 keycap emojis gets the
         same keycaps attached as reactions, so an allowed user can answer with
         one tap (forwarded via ``_maybe_forward_reaction_answer``). Best effort
         only: failures are logged and never affect the send.
@@ -5081,7 +5081,7 @@ class FluxerAdapter(BasePlatformAdapter):
     ) -> SendResult:
         """Reaction-answerable clarify prompt.
 
-        Choice prompts get one keycap reaction per option (1-4) beside the numbered
+        Choice prompts get one keycap reaction per option (1-9) beside the numbered
         text; a reaction resolves the clarify through
         ``tools.clarify_gateway.resolve_gateway_clarify`` exactly like a typed number.
         Text replies keep working via the gateway intercept. Multi-select and
@@ -5262,7 +5262,7 @@ class FluxerAdapter(BasePlatformAdapter):
 
         The gateway resolves reactions only while a matching pending action exists;
         decision asks that arrive as plain messages (cron/monitor reports) register no
-        action, so their keycap (1-4) and approve/deny (✅/❌) reactions are
+        action, so their keycap (1-9) and approve/deny (✅/❌) reactions are
         re-delivered to the agent as an ordinary message the turn can act on.
         Works in DMs and allowlisted guild channels/threads; settled clarify and
         approval cards are excluded so stale clicks never wake the agent.

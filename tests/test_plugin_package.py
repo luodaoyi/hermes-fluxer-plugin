@@ -3731,16 +3731,17 @@ def test_presence_settings_default_to_online(monkeypatch):
 
 def test_reaction_answer_constants_normalize_keycaps():
     assert fluxer_adapter._REACTION_ANSWER_DIGITS == {
-        "1\u20e3": "1",
-        "2\u20e3": "2",
-        "3\u20e3": "3",
-        "4\u20e3": "4",
+        f"{digit}\u20e3": digit for digit in "123456789"
     }
-    assert len(fluxer_adapter._CLARIFY_REACTION_EMOJIS) == 4
-    for emoji, digit in zip(fluxer_adapter._CLARIFY_REACTION_EMOJIS, "1234"):
+    assert len(fluxer_adapter._CLARIFY_REACTION_EMOJIS) == 9
+    for emoji, digit in zip(fluxer_adapter._CLARIFY_REACTION_EMOJIS, "123456789"):
         assert fluxer_adapter._normalize_reaction_emoji(emoji) == digit + "\u20e3"
     assert (
         fluxer_adapter._normalize_reaction_emoji("2\ufe0f\u20e3")
+        in fluxer_adapter._REACTION_ANSWER_DIGITS
+    )
+    assert (
+        fluxer_adapter._normalize_reaction_emoji("9\ufe0f\u20e3")
         in fluxer_adapter._REACTION_ANSWER_DIGITS
     )
 
@@ -3749,6 +3750,10 @@ def test_keycap_emojis_in_text_matches_both_encodings():
     assert fluxer_adapter._keycap_emojis_in_text(
         "\u2192 1\ufe0f\u20e3 re-run \u00b7 2\ufe0f\u20e3 skip"
     ) == ["1\ufe0f\u20e3", "2\ufe0f\u20e3"]
+    assert fluxer_adapter._keycap_emojis_in_text("9\u20e3 last \u00b7 5\ufe0f\u20e3 mid") == [
+        "5\ufe0f\u20e3",
+        "9\ufe0f\u20e3",
+    ]
     assert fluxer_adapter._keycap_emojis_in_text("2\u20e3 then 1\u20e3") == [
         "1\ufe0f\u20e3",
         "2\ufe0f\u20e3",
