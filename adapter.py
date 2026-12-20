@@ -5420,16 +5420,25 @@ class FluxerAdapter(BasePlatformAdapter):
         session_key = pending["session_key"]
         request_id = pending.get("request_id")
         choice = str(action.get("choice") or "deny")
-        if request_id:
-            from tools.approval import resolve_gateway_approval_card
+        try:
+            if request_id:
+                from tools.approval import resolve_gateway_approval_card
 
-            count = resolve_gateway_approval_card(
-                session_key, choice, request_id, actor_id=user_id, extra=self.config.extra,
+                count = resolve_gateway_approval_card(
+                    session_key, choice, request_id, actor_id=user_id, extra=self.config.extra,
+                )
+            else:
+                from tools.approval import resolve_gateway_approval
+
+                count = resolve_gateway_approval(session_key, choice)
+        except Exception as exc:
+            logger.error(
+                "Fluxer approval resolve failed (request_id=%s, choice=%s): %s",
+                request_id,
+                choice,
+                exc,
             )
-        else:
-            from tools.approval import resolve_gateway_approval
-
-            count = resolve_gateway_approval(session_key, choice)
+            return
         if not count:
             if interaction:
                 await self._run_optional_ui(

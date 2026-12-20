@@ -336,6 +336,30 @@ async def test_rejected_shared_approval_notice_cannot_stall_event_dispatch(insta
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("via_interaction", [True, False])
+async def test_shared_approval_resolve_exception_fails_closed_without_raising(instance, shared_approval, via_interaction):
+    _, resolve = shared_approval
+    resolve.side_effect = RuntimeError("transient approval store failure")
+    result = await instance.send_exec_approval("thread", "echo test", "session", request_id="first")
+    assert result.success
+    instance._interaction_user_allowed = Mock(return_value=True)
+    instance._respond_to_interaction = AsyncMock()
+    if via_interaction:
+        await instance._handle_component_interaction(
+            approval_interaction(instance, "message-first", "owner"),
+        )
+    else:
+        action = next(
+            state for state in instance._pending_reaction_actions.values()
+            if state["message_id"] == "message-first" and state["choice"] == "once"
+        )
+        await instance._resolve_exec_approval_action(action, user_id="owner")
+    assert "message-first" in instance._pending_exec_approvals
+    assert any(state["message_id"] == "message-first" for state in instance._pending_component_actions.values())
+    assert any(state["message_id"] == "message-first" for state in instance._pending_reaction_actions.values())
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["send", "clarify", "exec", "slash", "retire", "resolve"])
 async def test_caller_cancellation_is_preserved_and_awaits_optional_cleanup(instance, resolvers, path):
     entered = asyncio.Event()
