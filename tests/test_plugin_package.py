@@ -3967,6 +3967,8 @@ async def test_reaction_forward_guards(monkeypatch):
     adapter._known_channel_ids.add("dm-1")
 
     async def fake_request(method, path, **kwargs):
+        if path == "/channels/dm-1":
+            return {"id": "dm-1", "type": 1}
         return {"author": {"id": "bot-1", "bot": True}, "content": "prompt"}
 
     forwarded = []
@@ -3994,7 +3996,10 @@ async def test_reaction_forward_guards(monkeypatch):
         data, message_id="m-9", channel_id="chan-unknown", emoji="1\u20e3"
     )
 
-    assert forwarded == []
+    # The guild-channel keycap and the DM approve both forward now; the stranger
+    # and the unknown-channel reactions are still blocked by the security gates.
+    assert len(forwarded) == 2
+    assert sorted(event.raw_message["emoji"] for event in forwarded) == sorted(["2\u20e3", "\u2705"])
 
 
 @pytest.mark.asyncio

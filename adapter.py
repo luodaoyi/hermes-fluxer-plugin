@@ -98,9 +98,11 @@ def _link_previews_enabled() -> bool:
     return raw in {"on", "true", "1", "yes"}
 
 # Reaction-answerable decisions: choice prompts expose 1-4 keycap reactions, and a keycap
-# reaction on any bot message in a DM is forwarded to the agent as a synthetic user message.
+# (1-4) or approve/deny (✅/❌) reaction on a bot message with no pending action is
+# forwarded to the agent as a synthetic user message.
 _CLARIFY_REACTION_EMOJIS = tuple(f"{digit}\ufe0f\u20e3" for digit in "1234")
 _REACTION_ANSWER_DIGITS = {f"{digit}\u20e3": digit for digit in "1234"}
+_DECISION_REACTION_LABELS = {"\u2705": "approve", "\u274c": "deny"}
 _REACTION_FORWARD_DEDUPE_SECONDS = 600.0
 
 _RECONNECT_BASE_DELAY = 2.0
@@ -1722,9 +1724,10 @@ class FluxerAdapter(BasePlatformAdapter):
         self._pending_clarify_cards: Dict[str, Dict[str, Any]] = {}
         self._reaction_forwards: OrderedDict[str, float] = OrderedDict()
         self._reaction_forwards_inflight: set[str] = set()
-        # Tombstones keep retired clarification clicks out of the generic DM
-        # fallback. Bounded independently from the active cards/actions.
+        # Tombstones keep retired clarification and approval clicks out of the generic
+        # reaction-answer fallback. Bounded independently from active cards/actions.
         self._clarify_message_ids: OrderedDict[str, None] = OrderedDict()
+        self._approval_message_ids: OrderedDict[str, None] = OrderedDict()
         self._pending_voice_joins: Dict[str, Dict[str, Any]] = {}
         self._last_voice_server_update: Optional[Dict[str, Any]] = None
         self._voice_server_update_handler: Optional[Callable[[Dict[str, Any], Dict[str, Any]], Any]] = None
@@ -2416,6 +2419,7 @@ class FluxerAdapter(BasePlatformAdapter):
                 "request_id": request_id,
             }
             self._pending_exec_approvals[message_id] = pending
+            self._remember_approval_message_id(message_id)
             if components_enabled:
                 self._register_component_actions(
                     component_actions,
@@ -2472,6 +2476,7 @@ class FluxerAdapter(BasePlatformAdapter):
             message_id = str(data.get("id") or "")
             if not message_id:
                 return SendResult(success=False, error="Fluxer slash confirm message missing id", retryable=True)
+            self._remember_approval_message_id(message_id)
             if components_enabled:
                 self._register_component_actions(
                     component_actions,
@@ -5223,20 +5228,46 @@ class FluxerAdapter(BasePlatformAdapter):
         notice = f"✅ answered: {choice}" if resolved else "↩️ this prompt has already ended"
         await self.retire_clarify_card(clarify_id, notice)
 
+    def _remember_approval_message_id(self, message_id: str) -> None:
+        mid = str(message_id or "").strip()
+        if not mid:
+            return
+        self._approval_message_ids[mid] = None
+        self._approval_message_ids.move_to_end(mid)
+        while len(self._approval_message_ids) > 1000:
+            self._approval_message_ids.popitem(last=False)
+
+    def _channel_allowed_for_reaction(
+        self,
+        channel_id: str,
+        chat_type: str,
+        *,
+        parent_chat_id: Optional[str] = None,
+    ) -> bool:
+        if chat_type == "dm" or not self._allowed_channel_ids:
+            return True
+        if channel_id in self._allowed_channel_ids:
+            return True
+        parent_id = parent_chat_id if parent_chat_id is not None else self._thread_parents.get(str(channel_id))
+        if self._thread_is_bot_owned(str(channel_id)) is not True:
+            parent_id = None
+        return bool(parent_id and parent_id in self._allowed_channel_ids)
+
     async def _maybe_forward_reaction_answer(
         self, data: Dict[str, Any], *, message_id: str, channel_id: str, emoji: str
     ) -> None:
-        """Forward a keycap reaction on a bot message in a DM as a synthetic user message.
+        """Forward decision reactions on a bot message as a synthetic user message.
 
         The gateway resolves reactions only while a matching pending action exists;
         decision asks that arrive as plain messages (cron/monitor reports) register no
-        action, so their keycap reactions are re-delivered to the agent as an ordinary
-        message the turn can act on.
+        action, so their keycap (1-4) and approve/deny (✅/❌) reactions are
+        re-delivered to the agent as an ordinary message the turn can act on.
+        Works in DMs and allowlisted guild channels/threads; settled clarify and
+        approval cards are excluded so stale clicks never wake the agent.
         """
         digit = _REACTION_ANSWER_DIGITS.get(emoji)
-        if not digit:
-            return
-        if data.get("guild_id") or ((data.get("guild") or {}).get("id")):
+        label = _DECISION_REACTION_LABELS.get(emoji)
+        if not digit and not label:
             return
         user = data.get("user") or ((data.get("member") or {}).get("user") or {})
         user_id = str(data.get("user_id") or user.get("id") or "")
@@ -5247,7 +5278,11 @@ class FluxerAdapter(BasePlatformAdapter):
             return
         if not channel_id or channel_id not in self._known_channel_ids:
             return
-        if message_id in self._clarify_message_ids:
+        if (
+            message_id in self._clarify_message_ids
+            or message_id in self._approval_message_ids
+            or message_id in self._pending_exec_approvals
+        ):
             return
         key = f"{channel_id}:{message_id}:{emoji}:{user_id}"
         now = time.monotonic()
@@ -5258,11 +5293,26 @@ class FluxerAdapter(BasePlatformAdapter):
             return
         self._reaction_forwards_inflight.add(key)
         try:
-            # A missing guild_id is not proof of a DM. Fluxer reaction events
-            # may omit guild context in channels/threads too. Read the channel
-            # and fail closed; never inject their text into a private session.
-            channel = await self._request("GET", f"/channels/{_quote_id(channel_id)}")
-            if channel.get("type") not in (1, "1", "dm", "direct", "private") or channel.get("guild_id"):
+            # Resolve the real channel kind before forwarding: a missing guild_id
+            # is not proof of a DM, and routing a guild reaction under chat_type="dm"
+            # would split it into a phantom DM session. Fail closed if unknown.
+            raw_channel_type = data.get("channel_type") or (data.get("channel") or {}).get("type")
+            if raw_channel_type is not None:
+                chat_type = _chat_type(raw_channel_type)
+            else:
+                known_kind = self._classify_untyped_event(channel_id)
+                if known_kind is None:
+                    known_kind = await self._resolve_channel_kind(channel_id)
+                if not known_kind:
+                    return
+                chat_type = known_kind
+            source_chat_id, source_chat_type, parent_chat_id, _pending_parent = await self._resolve_thread_source(
+                {"channel_id": channel_id}, channel_id, chat_type
+            )
+            if not self._channel_allowed_for_reaction(
+                channel_id, source_chat_type, parent_chat_id=parent_chat_id
+            ):
+                logger.debug("Fluxer ignoring reaction answer in a channel outside the allowed set")
                 return
             message = await self._request(
                 "GET", f"/channels/{_quote_id(channel_id)}/messages/{_quote_id(message_id)}"
@@ -5273,18 +5323,27 @@ class FluxerAdapter(BasePlatformAdapter):
             excerpt = " ".join(str(_message_content(message) or "").split())[:600]
             display_name = str(user.get("username") or user.get("global_name") or user_id)
             synthetic_id = f"reaction-answer-{message_id}-{emoji[0]}-{user_id}-{time.time_ns()}"
+            reaction_desc = f"{digit}\u20e3" if digit else f"{emoji} ({label})"
             text = (
-                f"[reaction answer] {display_name} reacted {digit}\u20e3 to a message from me "
+                f"[reaction answer] {display_name} reacted {reaction_desc} to a message from me "
                 f"in this chat (message {message_id}). That message said:\n> {excerpt}\n\n"
-                "Treat the reaction as their answer or selection for that prompt."
+                "Treat the reaction as their answer, selection, or approve/deny decision for that prompt."
             )
+            guild_id = None
+            if source_chat_type != "dm":
+                guild_id = (
+                    data.get("guild_id")
+                    or (data.get("channel") or {}).get("guild_id")
+                    or (self._thread_info_cache.get(channel_id) or {}).get("guild_id")
+                )
             source = self.build_source(
-                chat_id=channel_id,
+                chat_id=source_chat_id,
                 chat_name=None,
-                chat_type="dm",
+                chat_type=source_chat_type,
                 user_id=user_id,
                 user_name=display_name,
-                guild_id=None,
+                guild_id=guild_id,
+                parent_chat_id=parent_chat_id,
                 message_id=synthetic_id,
             )
             event = MessageEvent(
@@ -5301,7 +5360,7 @@ class FluxerAdapter(BasePlatformAdapter):
                 timestamp=datetime.now(tz=timezone.utc),
             )
             await self.handle_message(event)
-            logger.info('Fluxer reaction answer forwarded (digit=%s)', digit)
+            logger.info('Fluxer reaction answer forwarded (%s)', reaction_desc)
 
             self._reaction_forwards[key] = time.monotonic()
             self._reaction_forwards.move_to_end(key)
@@ -5453,6 +5512,7 @@ class FluxerAdapter(BasePlatformAdapter):
                 )
             return
         self._pending_exec_approvals.pop(message_id)
+        self._remember_approval_message_id(message_id)
         logger.info("Fluxer approval settled (request_id=%s, choice=%s)", request_id, choice)
         for cid, state in list(self._pending_component_actions.items()):
             if state.get("message_id") == message_id:
@@ -5500,6 +5560,7 @@ class FluxerAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.error("Fluxer slash confirm resolve failed: %s", exc)
         message_id = str(action.get("message_id") or (((interaction or {}).get("message") or {}).get("id")) or "")
+        self._remember_approval_message_id(message_id)
         for rid, state in list(self._pending_reaction_actions.items()):
             if state.get("message_id") == message_id:
                 self._pending_reaction_actions.pop(rid, None)
@@ -5800,6 +5861,8 @@ class FluxerAdapter(BasePlatformAdapter):
                 self._pending_reaction_actions.pop(rid, None)
                 if slash_cancel_action is None and state.get("kind") == "slash_confirm":
                     slash_cancel_action = state
+        if pending or slash_cancel_action:
+            self._remember_approval_message_id(message_id)
         for clarify_key, card in list(self._pending_clarify_cards.items()):
             if card.get("message_id") == message_id:
                 self._pending_clarify_cards.pop(clarify_key, None)

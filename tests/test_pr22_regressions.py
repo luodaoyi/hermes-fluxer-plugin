@@ -56,11 +56,69 @@ async def test_reaction_forward_rejects_other_bots():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("channel_type", [0, 2, 3, 11])
-async def test_reaction_forward_checks_channel_not_missing_guild(channel_type):
+@pytest.mark.parametrize("channel_type,expected_chat_type", [(0, "channel"), (2, "channel"), (3, "group"), (11, "thread")])
+async def test_reaction_forward_includes_guild_channels_with_real_chat_type(channel_type, expected_chat_type):
     adapter = reaction_adapter()
     requests_for(adapter, channel_type=channel_type)
     await adapter._handle_reaction_add(reaction_data())
+    adapter.handle_message.assert_awaited_once()
+    event = adapter.handle_message.await_args.args[0]
+    assert event.source.chat_type == expected_chat_type
+
+
+@pytest.mark.asyncio
+async def test_reaction_forward_fails_closed_when_channel_type_missing():
+    adapter = reaction_adapter()
+
+    async def request(method, path, **kwargs):
+        if path == "/channels/dm-1":
+            return {"id": "dm-1"}
+        return {"id": "message-1", "author": {"id": "bot-1", "bot": True}, "content": "1️⃣ Continue"}
+
+    adapter._request = AsyncMock(side_effect=request)
+    await adapter._handle_reaction_add(reaction_data())
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reaction_forward_respects_allowed_channels_and_thread_ownership():
+    adapter = reaction_adapter()
+    adapter._allowed_channel_ids = {"allowed-chan"}
+    adapter._known_channel_ids.update({"allowed-chan", "blocked-chan", "bot-thread", "human-thread"})
+
+    async def request(method, path, **kwargs):
+        if path == "/channels/allowed-chan":
+            return {"id": "allowed-chan", "type": 0, "guild_id": "g-1"}
+        if path == "/channels/blocked-chan":
+            return {"id": "blocked-chan", "type": 0, "guild_id": "g-1"}
+        if path == "/channels/bot-thread":
+            return {"id": "bot-thread", "type": 11, "guild_id": "g-1", "parent_id": "allowed-chan", "owner_id": "bot-1"}
+        if path == "/channels/human-thread":
+            return {"id": "human-thread", "type": 11, "guild_id": "g-1", "parent_id": "allowed-chan", "owner_id": "user-1"}
+        return {"id": "message-1", "author": {"id": "bot-1", "bot": True}, "content": "1️⃣ Continue"}
+
+    adapter._request = AsyncMock(side_effect=request)
+
+    await adapter._handle_reaction_add(reaction_data(channel_id="blocked-chan", guild_id="g-1"))
+    await adapter._handle_reaction_add(reaction_data(channel_id="human-thread", guild_id="g-1"))
+    adapter.handle_message.assert_not_awaited()
+
+    await adapter._handle_reaction_add(reaction_data(channel_id="allowed-chan", guild_id="g-1"))
+    await adapter._handle_reaction_add(reaction_data(channel_id="bot-thread", guild_id="g-1"))
+    assert adapter.handle_message.await_count == 2
+    first_source = adapter.handle_message.await_args_list[0].args[0].source
+    second_source = adapter.handle_message.await_args_list[1].args[0].source
+    assert (first_source.chat_id, first_source.chat_type, first_source.guild_id) == ("allowed-chan", "channel", "g-1")
+    assert (second_source.chat_id, second_source.chat_type, second_source.parent_chat_id) == ("bot-thread", "thread", "allowed-chan")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("emoji", ["\u2705", "\u274c"])
+async def test_settled_approval_card_is_not_forwarded_as_a_new_answer(emoji):
+    adapter = reaction_adapter()
+    requests_for(adapter, channel_type=0)
+    adapter._remember_approval_message_id("message-1")
+    await adapter._handle_reaction_add(reaction_data(emoji={"name": emoji}, guild_id="g-1"))
     adapter.handle_message.assert_not_awaited()
 
 
