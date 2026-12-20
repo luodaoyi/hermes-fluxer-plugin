@@ -117,7 +117,9 @@ _REST_RATE_LIMIT_MAX_DELAY = 60.0
 _THREAD_MEMBER_ADD_TIMEOUT_SECONDS = 2.0
 # One budget for an entire optional affordance/retirement batch, including REST
 # retries. Explicit react/unreact actions retain the normal request contract.
-_OPTIONAL_UI_TIMEOUT_SECONDS = 2.0
+# High-latency Fluxer instances (~0.9s/req) need headroom for 4 sequential
+# keycaps or edit+cleanup during card retirement.
+_OPTIONAL_UI_TIMEOUT_SECONDS = 10.0
 _PRESENCE_STATUSES = frozenset({"online", "idle", "dnd", "invisible", "offline"})
 _DEFAULT_PRESENCE_STATUS = "online"
 _DEFAULT_BACKLOG_LIMIT = 25
